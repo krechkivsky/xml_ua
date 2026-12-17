@@ -2289,11 +2289,19 @@ class CustomTreeView(QTreeView):
         self.xsd_appinfo = {}
         self.xsd_descriptions = {}
         self.xsd_schema = {}
+        self.xsd_simple_types = {}
         try:
             xsd_tree = etree.parse(path_to_xsd)
             root = xsd_tree.getroot()
 
             ns = {"xsd": "http://www.w3.org/2001/XMLSchema"}
+
+            for st in root.xpath("//xsd:simpleType", namespaces=ns):
+                st_name = st.get("name")
+                if not st_name:
+                    continue
+                restrictions, _unions = self._extract_simple_type_restrictions(st, ns)
+                self.xsd_simple_types[st_name] = {"restrictions": restrictions}
 
             root_element = root.xpath("//xsd:element[@name='UkrainianCadastralExchangeFile']", namespaces=ns)
             if root_element:
@@ -2304,6 +2312,22 @@ class CustomTreeView(QTreeView):
             log_msg(logFile, f"Помилка при парсингу XSD: {e}")
 
         return self.xsd_descriptions
+
+    def _extract_simple_type_restrictions(self, simple_type_elem, ns):
+        """
+        Витягує обмеження (facets) з xsd:simpleType.
+        Повертає (restrictions, unions), де restrictions — список dict {'base': ..., 'facets': {...}}.
+        """
+        restrictions = []
+        for res in simple_type_elem.xpath(".//xsd:restriction", namespaces=ns):
+            base = res.get("base")
+            facets = {}
+            for child in res:
+                local = etree.QName(child).localname
+                facets[local] = child.get("value")
+            restrictions.append({"base": base, "facets": facets})
+        unions = [u.get("memberTypes") for u in simple_type_elem.xpath("./xsd:union", namespaces=ns)]
+        return restrictions, unions
 
     def _parse_xsd_element(self, element, parent_path, ns):
         """Рекурсивно парсить XSD, збираючи структуру, типи та обмеження."""
@@ -2439,6 +2463,24 @@ class CustomTreeView(QTreeView):
                         )
                     if "type" not in element_info:
                         element_info["type"] = group_tag
+
+        # Simple leaf element: capture base type and restrictions so that
+        # empty-text validation can be decided from the real XSD instead of
+        # a hardcoded list of element names.
+        if not element_info.get("complex"):
+            base_type = element.get("type")
+            restrictions = []
+            local_st = element.find("xsd:simpleType", ns)
+            if local_st is not None:
+                local_restrictions, _unions = self._extract_simple_type_restrictions(local_st, ns)
+                restrictions.extend(local_restrictions)
+                res = local_st.find("xsd:restriction", ns)
+                if res is not None:
+                    base_type = res.get("base") or base_type
+            elif base_type and base_type in self.xsd_simple_types:
+                restrictions.extend(self.xsd_simple_types[base_type]["restrictions"])
+            element_info["base_type"] = base_type
+            element_info["restrictions"] = restrictions
 
         self.xsd_schema[full_path] = element_info
         return element_info
@@ -2837,6 +2879,55 @@ class CustomTreeView(QTreeView):
             ukr_parts.append(ukr_name)
         return " -> ".join(ukr_parts)
 
+    def _xsd_forbids_empty(self, element_schema):
+        """
+        Повертає True, якщо XSD забороняє порожній текстовий вміст для простого листового елемента.
+
+        Рішення базується на фактичних типах та обмеженнях XSD:
+        - складні типи (мають дочірні вузли) — порожній текст недійсний;
+        - fixed="" — порожнє значення є саме фіксованим значенням (дійсно);
+        - fixed="непорожнє" — порожнє значення заборонено;
+        - xsd:string без обмежень — порожній рядок дійсний;
+        - minLength > 0, pattern, length != 0, перелічення, цифрові обмеження — порожнє заборонено;
+        - інші прості типи (xsd:date, xsd:int, xsd:double тощо) — порожнє не є дійсним значенням.
+        """
+        if element_schema.get("complex"):
+            return True
+        fixed = element_schema.get("fixed")
+        if fixed is not None:
+            return fixed != ""
+        base_type = element_schema.get("base_type")
+        restrictions = element_schema.get("restrictions", [])
+        if not restrictions:
+            if base_type in (None, "xsd:string", "string"):
+                return False
+            return True
+        for res in restrictions:
+            facets = res.get("facets", {})
+            base = res.get("base") or base_type
+            if "minLength" in facets:
+                try:
+                    if int(facets["minLength"]) > 0:
+                        return True
+                except ValueError:
+                    pass
+            if "pattern" in facets:
+                return True
+            if "length" in facets:
+                try:
+                    if int(facets["length"]) != 0:
+                        return True
+                except ValueError:
+                    pass
+            for facet in ("minInclusive", "minExclusive", "totalDigits", "fractionDigits"):
+                if facet in facets:
+                    return True
+            if "enumeration" in facets:
+                return True
+        if base_type in (None, "xsd:string", "string"):
+            return False
+        return True
+
     def _validate_and_color_tree(self, generate_report=False):
         """
         Рекурсивно обходить дерево, валідує елементи та зафарбовує їх у разі помилки.
@@ -2922,8 +3013,7 @@ class CustomTreeView(QTreeView):
                 and isinstance(xml_element.tag, str)
                 and len(xml_element) == 0
                 and (not element_schema.get("complex") or is_company_name)
-                and not ("fixed" in element_schema and element_schema.get("fixed") == "")
-                and local_name not in {"Urban", "Rural", "Permanent"}
+                and self._xsd_forbids_empty(element_schema)
                 and not (xml_element.text or "").strip()
             )
             if is_empty_text_field:
