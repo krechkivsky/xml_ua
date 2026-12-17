@@ -182,10 +182,12 @@ class CustomTreeView(QTreeView):
                     self.edit(editor_index)
                 event.accept()
                 return
-            if (index.isValid() 
-                and index.data(TEXT_EDIT_CELL_ROLE) 
-                and self.state() 
-                != QAbstractItemView.State.EditingState):
+            if (
+                    index.isValid()
+                    and index.data(TEXT_EDIT_CELL_ROLE)
+                    and self.state()
+                    != QAbstractItemView.State.EditingState
+            ):
                 self.edit(index)
                 event.accept()
                 return
@@ -2904,7 +2906,6 @@ class CustomTreeView(QTreeView):
             return True
         for res in restrictions:
             facets = res.get("facets", {})
-            base = res.get("base") or base_type
             if "minLength" in facets:
                 try:
                     if int(facets["minLength"]) > 0:
@@ -3004,10 +3005,6 @@ class CustomTreeView(QTreeView):
             schema_path = re.sub(r"\[\d+\]", "", str(path or ""))
             element_schema = self.xsd_schema.get(schema_path, {})
             is_company_name = schema_path.endswith("/InfoLandWork/Executor/CompanyName")
-            try:
-                local_name = etree.QName(xml_element).localname if xml_element is not None else ""
-            except ValueError:
-                local_name = ""
             is_empty_text_field = (
                 xml_element is not None
                 and isinstance(xml_element.tag, str)
@@ -3044,7 +3041,7 @@ class CustomTreeView(QTreeView):
                 if "children" in schema:
                     existing_children_tags = {child.tag for child in xml_element}
 
-                                        # xs:choice групи: перевіркуємо взаїмовихість альтернатив і обов'язкості групи.
+                    # xs:choice групи: перевіркуємо взаїмовихість альтернатив і обов’язкості групи.
                     for choice_group in schema.get("choice_groups", []):
                         group_min_occurs = choice_group.get("minOccurs", "1")
                         present_alternatives = [

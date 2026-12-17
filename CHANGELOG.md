@@ -1,5 +1,9 @@
 # Журнал змін
 
+## v0.9.13 (2026-12-17)
+- **Fix** the handling of mutually exclusive XSD alternatives (`xs:choice`).
+- **Fix** the validation of empty XML elements for which empty content is permitted by the schema.
+- **Fix** aligned the custom XML validation with XSD rules.
 
 ## v0.9.12 (2026-10-19)
 - **New** Navigating the XML tree and editing attributes without a mouse.
