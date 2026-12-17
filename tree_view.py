@@ -268,8 +268,10 @@ class CustomTreeView(QTreeView):
             return
 
         try:
+            element_to_update = None
             if xml_element is not None:
-                xml_element.text = str(value) if value is not None else ""
+                element_to_update = xml_element
+                element_to_update.text = str(value) if value is not None else ""
                 owner = None
                 if self.parent and hasattr(self.parent, "_xml_data_for_tree"):
                     owner = self.parent._xml_data_for_tree(self)
@@ -278,18 +280,27 @@ class CustomTreeView(QTreeView):
                     rollback_matches = rollback_tree.xpath(f"/{full_path}")
                     if rollback_matches:
                         rollback_matches[0].text = str(value) if value is not None else ""
-                return
-
-            xpath_expression = f"/{full_path}"
-            elements = self.xml_tree.xpath(xpath_expression)
-
-            if elements:
-                element_to_update = elements[0]
-                element_to_update.text = str(value) if value is not None else ""
             else:
-                log_msg(
-                    logFile, f"ПОМИЛКА ЗБЕРЕЖЕННЯ: Елемент за шляхом '{xpath_expression}' не знайдено в XML-дереві."
-                )
+                xpath_expression = f"/{full_path}"
+                elements = self.xml_tree.xpath(xpath_expression)
+
+                if elements:
+                    element_to_update = elements[0]
+                    element_to_update.text = str(value) if value is not None else ""
+                else:
+                    log_msg(
+                        logFile, f"ПОМИЛКА ЗБЕРЕЖЕННЯ: Елемент за шляхом '{xpath_expression}' не знайдено в XML-дереві."
+                    )
+
+            if element_to_update is not None:
+                parent_xml_element = element_to_update.getparent()
+                if parent_xml_element is not None:
+                    parent_schema_path = self._parent_schema_path(full_path)
+                    chosen_child_tag = etree.QName(element_to_update).localname
+                    # Якщо редагований елемент є альтернативою xs:choice, вилучаємо
+                    # взаємовиключні альтернативи тієї ж групи, щоб помилка зникла.
+                    if self._remove_choice_siblings(parent_xml_element, parent_schema_path, chosen_child_tag):
+                        self.rebuild_tree_view()
         except Exception as e:
             log_msg(logFile, f"Критична помилка при оновленні XML-дерева: {e}")
 
@@ -1578,10 +1589,25 @@ class CustomTreeView(QTreeView):
         schema_parent_path = re.sub(r"\[\d+\]", "", parent_path) if parent_path else ""
 
         choice_options = {}
-        for child_info in schema.get("children", []):
-            child_tag = child_info["name"]
-            child_ukr_name = self.xsd_appinfo.get(f"{schema_parent_path}/{child_tag}", child_tag)
-            choice_options[child_ukr_name] = child_tag
+        seen_tags = set()
+        for choice_group in schema.get("choice_groups", []):
+            for child_info in choice_group.get("alternatives", []):
+                child_tag = child_info.get("name")
+                if not child_tag or child_tag in seen_tags:
+                    continue
+                seen_tags.add(child_tag)
+                child_ukr_name = self.xsd_appinfo.get(f"{schema_parent_path}/{child_tag}", child_tag)
+                choice_options[child_ukr_name] = child_tag
+
+        # Зворотня сумісність: якщо схему не розписано через choice_groups, беремо дітей.
+        if not choice_options:
+            for child_info in schema.get("children", []):
+                child_tag = child_info.get("name")
+                if not child_tag or child_tag in seen_tags:
+                    continue
+                seen_tags.add(child_tag)
+                child_ukr_name = self.xsd_appinfo.get(f"{schema_parent_path}/{child_tag}", child_tag)
+                choice_options[child_ukr_name] = child_tag
 
         if not choice_options:
             QMessageBox.warning(self, "Помилка", "Не знайдено варіантів для вибору.")
@@ -1611,8 +1637,16 @@ class CustomTreeView(QTreeView):
         else:
             new_xml_element.text = " "  # Додаємо пробіл, щоб тег не був самозакриваючим
         parent_xml_element.append(new_xml_element)
+        # Якщо доданий елемент є альтернативою xs:choice, вилучаємо взаємовиключні
+        # альтернативи тієї ж групи, щоб документ відповідав схемі.
+        removed_sibling = self._remove_choice_siblings(parent_xml_element, schema_parent_path, child_tag)
         new_child_index = len(parent_xml_element.findall(child_tag))
         full_child_path = f"{parent_path}/{child_tag}[{new_child_index}]"
+
+        if removed_sibling:
+            self.rebuild_tree_view()
+            self.parent.mark_as_changed(self)
+            return
 
         if child_tag in ("OwnershipInfo", "ProprietorCode"):
             self.sort_xml_tree_by_xsd()
@@ -1762,6 +1796,49 @@ class CustomTreeView(QTreeView):
             return elements[0] if elements else None
         else:  # Fallback для стандартного xml.etree
             return root.find(path)
+
+    def _parent_schema_path(self, full_path):
+        """Повертає схему-шлях батьківського елемента (без індексів [n])."""
+        schema_path = re.sub(r"\[\d+\]", "", full_path or "")
+        if "/" in schema_path:
+            return schema_path.rsplit("/", 1)[0]
+        return ""
+
+    def _find_choice_group_for_child(self, parent_schema_path, child_tag):
+        """
+        Знаходить групу xs:choice батька, до якої належить прямой дочірній елемент child_tag.
+
+        Повертає (choice_group_dict, alternative_names) або None, якщо дитина не є
+        альтернативою жодної групи choice батька. Не залежить від імені XML-батька,
+        а саме від структури XSD (choice_groups).
+        """
+        parent_info = self.xsd_schema.get(parent_schema_path)
+        if not parent_info:
+            return None
+        for choice_group in parent_info.get("choice_groups", []):
+            alt_names = [alt.get("name") for alt in choice_group.get("alternatives", [])]
+            if child_tag in alt_names:
+                return choice_group, alt_names
+        return None
+
+    def _remove_choice_siblings(self, parent_xml_element, parent_schema_path, chosen_child_tag):
+        """
+        Видаляє з parent_xml_element усі інші альтернативи тієї ж групи xs:choice,
+        що належать chosen_child_tag. Залишає лише обрану альтернативу.
+        Не чіпає елементи з інших груп choice та звичайні елементи sequence/all.
+        """
+        found = self._find_choice_group_for_child(parent_schema_path, chosen_child_tag)
+        if not found:
+            return
+        _choice_group, alt_names = found
+        removed = False
+        for alt_name in alt_names:
+            if alt_name == chosen_child_tag:
+                continue
+            for existing in list(parent_xml_element.findall(alt_name)):
+                parent_xml_element.remove(existing)
+                removed = True
+        return removed
 
     def get_element_path(self, item):
         """Побудова повного шляху до елемента дерева."""
@@ -2248,6 +2325,8 @@ class CustomTreeView(QTreeView):
             "minOccurs": element.get("minOccurs", "1"),
             "maxOccurs": element.get("maxOccurs", "1"),
             "children": [],
+            "groups": [],
+            "choice_groups": [],
             "complex": False,
         }
         if "fixed" in element.attrib:
@@ -2274,9 +2353,16 @@ class CustomTreeView(QTreeView):
             # while its XML instance has no children yet.
             element_info["complex"] = True
 
-            def _append_group_children(group_node, in_choice=False):
+            def _append_group_children(
+                group_node,
+                in_choice=False,
+                current_group=None,
+                current_choice=None,
+            ):
                 """
                 Додає дочірні елементи з урахуванням вкладених sequence/choice/all.
+                Зберігає границі композиторів у element_info["groups"] та
+                записує альтернативи xs:choice у element_info["choice_groups"].
                 """
                 for node in group_node:
                     local_name = etree.QName(node).localname
@@ -2286,15 +2372,73 @@ class CustomTreeView(QTreeView):
                             if in_choice:
                                 child_info["minOccurs"] = "0"
                             element_info["children"].append(child_info)
+                            if current_group is not None:
+                                current_group["children"].append(child_info)
+                            if current_choice is not None:
+                                current_choice["alternatives"].append(child_info)
                     elif local_name in ("sequence", "choice", "all"):
-                        _append_group_children(node, in_choice=(in_choice or local_name == "choice"))
+                        group_dict = {
+                            "tag": local_name,
+                            "minOccurs": node.get("minOccurs", "1"),
+                            "maxOccurs": node.get("maxOccurs", "1"),
+                            "children": [],
+                        }
+                        if current_group is not None:
+                            current_group["children"].append(group_dict)
+                        if local_name == "choice":
+                            choice_dict = {
+                                "tag": "choice",
+                                "minOccurs": node.get("minOccurs", "1"),
+                                "maxOccurs": node.get("maxOccurs", "1"),
+                                "alternatives": [],
+                            }
+                            _append_group_children(
+                                node,
+                                in_choice=True,
+                                current_group=group_dict,
+                                current_choice=choice_dict,
+                            )
+                        else:
+                            _append_group_children(
+                                node,
+                                in_choice=in_choice,
+                                current_group=group_dict,
+                                current_choice=current_choice,
+                            )
 
             for group_tag in ["sequence", "choice", "all"]:
                 groups = complex_type.findall(f"xsd:{group_tag}", ns)
                 for group in groups:
+                    group_dict = {
+                        "tag": group_tag,
+                        "minOccurs": group.get("minOccurs", "1"),
+                        "maxOccurs": group.get("maxOccurs", "1"),
+                        "children": [],
+                    }
+                    element_info["groups"].append(group_dict)
+                    if group_tag == "choice":
+                        choice_dict = {
+                            "tag": "choice",
+                            "minOccurs": group.get("minOccurs", "1"),
+                            "maxOccurs": group.get("maxOccurs", "1"),
+                            "alternatives": [],
+                        }
+                        element_info["choice_groups"].append(choice_dict)
+                        _append_group_children(
+                            group,
+                            in_choice=True,
+                            current_group=group_dict,
+                            current_choice=choice_dict,
+                        )
+                    else:
+                        _append_group_children(
+                            group,
+                            in_choice=False,
+                            current_group=group_dict,
+                            current_choice=None,
+                        )
                     if "type" not in element_info:
                         element_info["type"] = group_tag
-                    _append_group_children(group, in_choice=(group_tag == "choice"))
 
         self.xsd_schema[full_path] = element_info
         return element_info
@@ -2779,7 +2923,7 @@ class CustomTreeView(QTreeView):
                 and len(xml_element) == 0
                 and (not element_schema.get("complex") or is_company_name)
                 and not ("fixed" in element_schema and element_schema.get("fixed") == "")
-                and local_name not in {"Urban", "Rural"}
+                and local_name not in {"Urban", "Rural", "Permanent"}
                 and not (xml_element.text or "").strip()
             )
             if is_empty_text_field:
@@ -2810,40 +2954,59 @@ class CustomTreeView(QTreeView):
                 if "children" in schema:
                     existing_children_tags = {child.tag for child in xml_element}
 
-                    if schema.get("type") == "choice" and schema.get("minOccurs", "1") != "0":
-                        if not any(child["name"] in existing_children_tags for child in schema.get("children", [])):
+                                        # xs:choice групи: перевіркуємо взаїмовихість альтернатив і обов'язкості групи.
+                    for choice_group in schema.get("choice_groups", []):
+                        group_min_occurs = choice_group.get("minOccurs", "1")
+                        present_alternatives = [
+                            alt for alt in choice_group.get("alternatives", [])
+                            if alt.get("name") in existing_children_tags
+                        ]
+
+                        if len(present_alternatives) > 1:
+                            is_structure_valid = False
+                            present_names = ", ".join(
+                                self.xsd_appinfo.get(f"{path}/{alt.get('name')}", alt.get("name"))
+                                for alt in present_alternatives
+                            ).rstrip(" ⋮⎵")
+                            if generate_report:
+                                error_msg = (
+                                    f"В елементі '{item.text().rstrip(' ⋮⎵')}' "
+                                    f"замасровані взаїмовихісті альтернатив: {present_names}"
+                                )
+                                direct_item_errors.append(error_msg)
+                                errors.append(error_msg)
+                        elif len(present_alternatives) == 0 and group_min_occurs != "0":
                             is_structure_valid = False
                             possible_children_ukr = ", ".join(
-                                [
-                                    self.xsd_appinfo.get(f"{path}/{child['name']}", child["name"])
-                                    for child in schema.get("children", [])
-                                ]
-                            ).rstrip(" ⋮↵")
+                                self.xsd_appinfo.get(f"{path}/{alt.get('name')}", alt.get("name"))
+                                for alt in choice_group.get("alternatives", [])
+                            ).rstrip(" ⋮⎵")
                             if generate_report:
-                                error_msg = (f"В елементі '{item.text().rstrip(' ⋮↵')}' "
-                                             f"відсутній один з піделементів: {possible_children_ukr}")
+                                error_msg = (
+                                    f"В елементі '{item.text().rstrip(' ⋮⎵')}' "
+                                    f"відсутний один з піделементів: {possible_children_ukr}"
+                                )
                                 direct_item_errors.append(error_msg)
-
                                 errors.append(error_msg)
-                    else:  # Перевірка для xsd:sequence та xsd:all
+
+                    # Звычнь секвенції/all: перевіркуємо обов'язкості діті, що не належуться до choice.
+                    if not schema.get("choice_groups"):
                         for child_schema in schema.get("children", []):
                             if (
-                                schema.get("type") != "choice"
-                                and child_schema.get("minOccurs", "1") != "0"
+                                child_schema.get("minOccurs", "1") != "0"
                                 and child_schema["name"] not in existing_children_tags
                             ):
                                 is_structure_valid = False
                                 if generate_report:
                                     child_ukr_name = self.xsd_appinfo.get(
                                         f"{path}/{child_schema['name']}", child_schema["name"]
-                                    ).rstrip(" ⋮↵")
-                                    parent_ukr_name = item.text().rstrip(" ⋮↵")
+                                    ).rstrip(" ⋮⎵")
+                                    parent_ukr_name = item.text().rstrip(" ⋮⎵")
 
                                     error_msg = (
-                                        f"В елементі '{parent_ukr_name}' відсутній піделемент '{child_ukr_name}'"
+                                        f"В елементі '{parent_ukr_name}' відсутний піделемент '{child_ukr_name}'"
                                     )
                                     direct_item_errors.append(error_msg)
-
                                     errors.append(error_msg)
 
             is_branch_valid = is_self_valid and is_structure_valid and not has_invalid_child
